@@ -272,14 +272,16 @@ through its item DTO. Episode indexes for detection must be nonnegative JSON
 integers or strings of ASCII decimal digits. A missing, empty, malformed,
 equal or reversed end leaves the usual single-episode handling in place.
 
-The completed Stop records the first episode through the usual provider-ID
-lookup, event time and dedupe rules. The end index describes Jellyfin's
-episode order. The plugin sends one item name and provider ID map, while
-Jellyfin can join translated titles, omit missing results and use locally
-edited titles. Reliable tracking of later episodes requires an identity
-for each constituent episode. Jellyfin Connection explains the skipped
-plays after a valid completed range. Now Playing tracks one session per
-file. Partial stops and manual marks keep their existing behavior.
+A completed Stop handles one episode through the usual provider-ID lookup,
+event time and dedupe rules. The end index describes Jellyfin's episode
+order. The plugin sends one item name and provider ID map, while Jellyfin
+can join translated titles, omit missing results and use locally edited
+titles. The surviving provider IDs can refer to a later episode when the
+first lookup returns no result. Reliable range tracking requires an identity
+for each constituent episode. Jellyfin Connection explains the single-episode
+limit and prompts users to check their history for missing plays. Now Playing
+tracks one session per file. Partial stops and manual marks keep their existing
+behavior.
 
 Emby keeps its existing first-episode behavior and ignores the Jellyfin
 range field. Plex and Kodi list each episode of a merged file as its own

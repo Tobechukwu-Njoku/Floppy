@@ -268,7 +268,7 @@ def setup_guides(request, slug, context):
                                  "tooltip": warning["text"]}
         description = _("Jellyfin sends what you watch to this URL. Choose the setup that matches your plugin repository.")
         if jellyfin_range_skipped(request.user.id):
-            description = _("Floppy recorded only the first episode of a recent merged file. The Jellyfin webhook did not identify the remaining episodes. You can add those plays manually.")
+            description = _("The webhook for a recent merged file identified only one episode. Check your history and add any missing plays manually.")
         merged = {**official, "title": _("Jellyfin webhook"), "steps": [], "methodLabel": _("Plugin repository"),
                   "description": description,
                   "methods": [{"title": _("Official plugin repository"), "description": official["description"], "steps": official["steps"]},

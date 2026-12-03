@@ -290,6 +290,27 @@ class JellyfinEpisodeRangeTests(TestCase):
         mock_client.assert_not_called()
         self.assert_completed_episodes(12)
 
+    def test_range_notice_leaves_episode_identity_unspecified(self, _mock_client):
+        # Jellyfin kept the file's starting index but supplied E12's provider ID
+        # after the E11 lookup returned no result.
+        self.payload["Item"].update(
+            Name="Mission Accomplished",
+            IndexNumberEnd="12",
+            ProviderIds={"Tvdb": "10012"},
+        )
+        self.resolve_first_episode_to(3, 12, {3: [11, 12]})
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+        self.assertEqual(len(self.completed_episodes()), 1)
+
+        self.client.force_login(self.user)
+        response = self.client.get(
+            reverse("provider_detail", args=["jellyfin"]), {"tab": "connection"},
+        )
+        self.assertContains(
+            response, "The webhook for a recent merged file identified only one episode.",
+        )
+        self.assertNotContains(response, "Floppy recorded only the first episode")
+
     def test_matching_first_coordinates_do_not_establish_follower_identity(
         self, mock_client,
     ):

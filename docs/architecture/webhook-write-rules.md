@@ -112,8 +112,9 @@ Each subsequent old Stop renews the warning for another 30 days. The
 unofficial plugin's Default payload uses separate playback fields and can omit
 the end index without triggering the notice.
 
-A completed Jellyfin Stop with a valid increasing range still writes only
-the resolved first episode. After processing that episode, the worker sets
-a separate 30-day per-user signal so Jellyfin Connection explains why the
-remaining plays were skipped and how to add them. An updated template
-enables range detection. Full tracking requires per-episode identity data.
+A completed Jellyfin Stop with a valid increasing range still processes one
+resolved episode. When tracking returns an episode item, the worker sets a
+separate 30-day per-user signal. Jellyfin Connection explains that the webhook
+identified one episode and prompts users to check their history for missing
+plays. An updated template enables range detection. Full tracking requires
+per-episode identity data.

@@ -144,13 +144,13 @@ class JellyfinTemplateOutdatedNoticeTests(TestCase):
 
     def test_skipped_range_notice_is_independent_of_template_warning(self):
         url = reverse("provider_detail", args=["jellyfin"]) + "?tab=connection"
-        message = "Floppy recorded only the first episode of a recent merged file."
+        message = "The webhook for a recent merged file identified only one episode."
         self.assertNotContains(self.client.get(url), message)
 
         cache.set(self.skipped_key, True)
         response = self.client.get(url)
         self.assertContains(response, message)
-        self.assertContains(response, "You can add those plays manually.")
+        self.assertContains(response, "Check your history and add any missing plays manually.")
         self.assertNotContains(response, 'data-testid="jellyfin-template-outdated"')
 
 
