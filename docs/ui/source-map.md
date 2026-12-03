@@ -1159,6 +1159,8 @@ PR #1878: The browser file-import mount now supplies a DOM chooser to the univer
 - `src/templates/users/components/import_sources_island.html`
 - `src/templates/users/components/settings_form_island.html`
 
+Jellyfin → Connection (#2016) takes the official plugin template, re-copy warning, and recent skipped-episode explanation from `src/users/provider_guides.py`. The browser mounts the React-owned `frontend/ui/SetupGuide.jsx` through `mountSetupGuide.jsx` with `setup_guide.html` as its server fallback. The older inline guide in `users/providers/integrations/jellyfin.html` has no routed Connection consumer and retires with the historical integrations renderer. The provider API feeds Expo's `ProviderDetailView` from the shared model and preserves the browser-session requirement for the credential-bearing guide. Desktop and 390px Chromium verified the skipped-episode explanation and that the re-copy warning survives a current Stop and clears after 30 days without old Stops. iOS has no simulator or device verification. Android has no emulator or device verification.
+
 YouTube Takeout accepts `.tgz`/`.tar.gz` in the shared `ProviderFileImportView.jsx` upload model and the retained Django fallback. A focused Chromium browser check verifies the React-mounted provider picker accept list and description; React owns the provider-page import card, while the server fallback serves legacy import surfaces. Retire the fallback when those surfaces are removed. iOS/Android remain unverified.
 
 ## SET-ACTIVITY

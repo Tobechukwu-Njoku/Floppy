@@ -10,7 +10,7 @@ from django.utils.translation import gettext as _
 
 from app import helpers as app_helpers
 
-JELLYFIN_TEMPLATE = '{\n  "Event": "{{#if_equals NotificationType \'PlaybackStart\'}}Play{{/if_equals}}{{#if_equals NotificationType \'PlaybackStop\'}}Stop{{/if_equals}}{{#if_equals NotificationType \'PlaybackProgress\'}}{{#if IsPaused}}Pause{{else}}Play{{/if}}{{/if_equals}}{{#if_equals NotificationType \'UserDataSaved\'}}UserDataSaved{{/if_equals}}{{#if_equals NotificationType \'ItemAdded\'}}ItemAdded{{/if_equals}}{{#if_equals NotificationType \'ItemDeleted\'}}ItemDeleted{{/if_equals}}",\n  "PlaybackPositionTicks": "{{PlaybackPositionTicks}}",{{#if_equals NotificationType \'UserDataSaved\'}}\n  "SaveReason": "{{SaveReason}}",{{/if_equals}}\n  "Item": {\n    "Id": "{{ItemId}}",\n    "Type": "{{ItemType}}",\n    "Name": "{{Name}}",\n    "ProductionYear": "{{Year}}",\n    "ProviderIds": {\n      "Tmdb": "{{Provider_tmdb}}",\n      "Imdb": "{{Provider_imdb}}",\n      "Tvdb": "{{Provider_tvdb}}"\n    },\n    "UserData": {\n      "Played": {{#if_equals NotificationType \'UserDataSaved\'}}{{#if_equals Played \'True\'}}true{{else}}false{{/if_equals}}{{else}}{{#if_equals PlayedToCompletion \'True\'}}true{{else}}false{{/if_equals}}{{/if_equals}},\n      "LastPlayedDate": "{{LastPlayedDate}}"{{#if_equals NotificationType \'UserDataSaved\'}}{{#if Rating}},\n      "Rating": {{Rating}}{{/if}}{{/if_equals}}\n    }{{#if_equals ItemType \'Episode\'}},\n    "SeriesName": "{{SeriesName}}",\n    "SeriesId": "{{SeriesId}}",\n    "ParentIndexNumber": {{SeasonNumber}},\n    "IndexNumber": {{EpisodeNumber}}\n    {{/if_equals}}\n  }\n}'
+JELLYFIN_TEMPLATE = '{\n  "Event": "{{#if_equals NotificationType \'PlaybackStart\'}}Play{{/if_equals}}{{#if_equals NotificationType \'PlaybackStop\'}}Stop{{/if_equals}}{{#if_equals NotificationType \'PlaybackProgress\'}}{{#if IsPaused}}Pause{{else}}Play{{/if}}{{/if_equals}}{{#if_equals NotificationType \'UserDataSaved\'}}UserDataSaved{{/if_equals}}{{#if_equals NotificationType \'ItemAdded\'}}ItemAdded{{/if_equals}}{{#if_equals NotificationType \'ItemDeleted\'}}ItemDeleted{{/if_equals}}",\n  "PlaybackPositionTicks": "{{PlaybackPositionTicks}}",{{#if_equals NotificationType \'UserDataSaved\'}}\n  "SaveReason": "{{SaveReason}}",{{/if_equals}}\n  "Item": {\n    "Id": "{{ItemId}}",\n    "Type": "{{ItemType}}",\n    "Name": "{{Name}}",\n    "ProductionYear": "{{Year}}",\n    "ProviderIds": {\n      "Tmdb": "{{Provider_tmdb}}",\n      "Imdb": "{{Provider_imdb}}",\n      "Tvdb": "{{Provider_tvdb}}"\n    },\n    "UserData": {\n      "Played": {{#if_equals NotificationType \'UserDataSaved\'}}{{#if_equals Played \'True\'}}true{{else}}false{{/if_equals}}{{else}}{{#if_equals PlayedToCompletion \'True\'}}true{{else}}false{{/if_equals}}{{/if_equals}},\n      "LastPlayedDate": "{{LastPlayedDate}}"{{#if_equals NotificationType \'UserDataSaved\'}}{{#if Rating}},\n      "Rating": {{Rating}}{{/if}}{{/if_equals}}\n    }{{#if_equals ItemType \'Episode\'}},\n    "SeriesName": "{{SeriesName}}",\n    "SeriesId": "{{SeriesId}}",\n    "ParentIndexNumber": {{SeasonNumber}},\n    "IndexNumber": {{EpisodeNumber}}{{#if_equals NotificationType \'PlaybackStop\'}},\n    "IndexNumberEnd": "{{EpisodeNumberEnd}}"{{/if_equals}}\n    {{/if_equals}}\n  }\n}'
 
 SEERR_TEMPLATE = """{
   "media_type": "{{media_type}}",
@@ -220,9 +220,11 @@ def setup_guides(request, slug, context):
         account = context.get("tautulli_account")
         return _tautulli_guide(request, account) if account else ([], {})
     if slug == "jellyfin":
+        from integrations.webhooks.jellyfin import jellyfin_range_skipped
+
         url = app_helpers.build_absolute_app_url(request, reverse("jellyfin_webhook", args=[request.user.token]))
         warning = {"title": _("Webhook template needs updating"),
-                   "text": _("Floppy is receiving updates from an older Jellyfin webhook template. Re-copy the template below into the Webhook plugin so the watched checkmark you set in Jellyfin and the Jellyfin link on shows can sync.")} \
+                   "text": _("Floppy is receiving updates from an older Jellyfin webhook template. Re-copy the template below into the Webhook plugin to sync watched checkmarks and links to shows in Jellyfin, and to detect merged episode files.")} \
             if context.get("jellyfin_template_outdated") else None
         official, _copy_values = _guide(
             _("Jellyfin Integration (Official Repo)"),
@@ -264,8 +266,11 @@ def setup_guides(request, slug, context):
         if warning:
             official["badge"] = {"label": _("Needs update"), "tone": "warning", "summary": _("Webhook template needs updating."),
                                  "tooltip": warning["text"]}
+        description = _("Jellyfin sends what you watch to this URL. Choose the setup that matches your plugin repository.")
+        if jellyfin_range_skipped(request.user.id):
+            description = _("Floppy recorded only the first episode of a recent merged file. The Jellyfin webhook did not identify the remaining episodes. You can add those plays manually.")
         merged = {**official, "title": _("Jellyfin webhook"), "steps": [], "methodLabel": _("Plugin repository"),
-                  "description": _("Jellyfin sends what you watch to this URL. Choose the setup that matches your plugin repository."),
+                  "description": description,
                   "methods": [{"title": _("Official plugin repository"), "description": official["description"], "steps": official["steps"]},
                               {"title": _("Unofficial plugin repository"), "description": unofficial["description"], "steps": unofficial["steps"]}]}
         return [merged], {"webhook": url}

@@ -5,6 +5,8 @@ from django.test import TestCase
 from django.urls import reverse
 
 from integrations.webhooks.jellyfin import (
+    JELLYFIN_RANGE_FIELD_MISSING_KEY,
+    JELLYFIN_RANGE_SKIPPED_KEY,
     JELLYFIN_TEMPLATE_OUTDATED_KEY,
     JellyfinWebhookProcessor,
 )
@@ -73,11 +75,13 @@ class JellyfinTemplateOutdatedNoticeTests(TestCase):
         self.user = get_user_model().objects.create_user(**self.credentials)
         self.client.login(**self.credentials)
         self.key = JELLYFIN_TEMPLATE_OUTDATED_KEY.format(user_id=self.user.id)
-        cache.delete(self.key)
+        self.range_key = JELLYFIN_RANGE_FIELD_MISSING_KEY.format(user_id=self.user.id)
+        self.skipped_key = JELLYFIN_RANGE_SKIPPED_KEY.format(user_id=self.user.id)
+        cache.delete_many([self.key, self.range_key, self.skipped_key])
 
     def tearDown(self):
         """Drop the flag so it cannot leak into other tests."""
-        cache.delete(self.key)
+        cache.delete_many([self.key, self.range_key, self.skipped_key])
 
     def test_notice_hidden_by_default(self):
         """No old-template traffic means no notice."""
@@ -120,6 +124,35 @@ class JellyfinTemplateOutdatedNoticeTests(TestCase):
         )
         self.assertNotContains(response, 'data-testid="jellyfin-template-outdated"')
 
+    def test_unattributed_old_episode_stop_keeps_recopy_notice_visible(self):
+        processor = JellyfinWebhookProcessor()
+        url = reverse("provider_detail", args=["jellyfin"]) + "?tab=connection"
+        item = {"Type": "Episode", "UserData": {"Played": True}}
+        stop = {"Event": "Stop", "Item": item}
+
+        # The unofficial Default payload has no top-level PlaybackPositionTicks.
+        processor.process_payload(stop, self.user)
+        self.assertNotContains(self.client.get(url), 'data-testid="jellyfin-template-outdated"')
+
+        stop["PlaybackPositionTicks"] = "42000000000"
+        processor.process_payload(stop, self.user)
+        self.assertContains(self.client.get(url), "detect merged episode files")
+
+        item["IndexNumberEnd"] = ""
+        processor.process_payload(stop, self.user)
+        self.assertContains(self.client.get(url), "detect merged episode files")
+
+    def test_skipped_range_notice_is_independent_of_template_warning(self):
+        url = reverse("provider_detail", args=["jellyfin"]) + "?tab=connection"
+        message = "Floppy recorded only the first episode of a recent merged file."
+        self.assertNotContains(self.client.get(url), message)
+
+        cache.set(self.skipped_key, True)
+        response = self.client.get(url)
+        self.assertContains(response, message)
+        self.assertContains(response, "You can add those plays manually.")
+        self.assertNotContains(response, 'data-testid="jellyfin-template-outdated"')
+
 
 class JellyfinTemplateFieldsTests(TestCase):
     """The template users paste must carry what the webhook needs."""
@@ -129,3 +162,12 @@ class JellyfinTemplateFieldsTests(TestCase):
         from users.provider_guides import JELLYFIN_TEMPLATE
 
         self.assertIn('"SeriesId": "{{SeriesId}}"', JELLYFIN_TEMPLATE)
+
+    def test_template_sends_episode_end_as_a_string_on_stop(self):
+        from users.provider_guides import JELLYFIN_TEMPLATE
+
+        self.assertIn(
+            "{{#if_equals NotificationType 'PlaybackStop'}},\n"
+            '    "IndexNumberEnd": "{{EpisodeNumberEnd}}"{{/if_equals}}',
+            JELLYFIN_TEMPLATE,
+        )

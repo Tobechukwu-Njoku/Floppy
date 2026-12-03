@@ -1,5 +1,6 @@
 import html
 import logging
+import re
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
@@ -51,14 +52,34 @@ JELLYFIN_TEMPLATE_OUTDATED_TTL = 30 * 24 * 60 * 60
 # Set while episode library events arrive without SeriesId (#2108), i.e. from
 # a template that predates the field.
 JELLYFIN_SERIES_ID_MISSING_KEY = "jellyfin_series_id_missing:{user_id}"
+JELLYFIN_RANGE_FIELD_MISSING_KEY = "jellyfin_range_field_missing:{user_id}"
+JELLYFIN_RANGE_SKIPPED_KEY = "jellyfin_range_skipped:{user_id}"
 
 
 def jellyfin_template_outdated(user_id) -> bool:
     """Return whether this user's Jellyfin webhook uses the old template."""
     return bool(
         cache.get(JELLYFIN_TEMPLATE_OUTDATED_KEY.format(user_id=user_id))
-        or cache.get(JELLYFIN_SERIES_ID_MISSING_KEY.format(user_id=user_id)),
+        or cache.get(JELLYFIN_SERIES_ID_MISSING_KEY.format(user_id=user_id))
+        or cache.get(JELLYFIN_RANGE_FIELD_MISSING_KEY.format(user_id=user_id)),
     )
+
+
+def jellyfin_range_skipped(user_id) -> bool:
+    """Return whether a recent completed Stop left later episodes unrecorded."""
+    return bool(cache.get(JELLYFIN_RANGE_SKIPPED_KEY.format(user_id=user_id)))
+
+
+def _episode_index(value) -> int | None:
+    """Read a JSON integer or the official template's decimal string."""
+    if type(value) is int:
+        return value if value >= 0 else None
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
 
 
 def _note_series_id(jellyfin_item, user_id):
@@ -238,6 +259,20 @@ class JellyfinWebhookProcessor(BaseWebhookProcessor):
             payload = {**payload, "Event": mark_event}
             event_type = mark_event
 
+        item = payload.get("Item") or {}
+        # The official template sends top-level ticks as a string. The
+        # unofficial plugin's Default payload reports playback in AdditionalData.
+        if (
+            event_type == "Stop"
+            and item.get("Type") == "Episode"
+            and isinstance(payload.get("PlaybackPositionTicks"), str)
+            and "IndexNumberEnd" not in item
+        ):
+            # Official templates omit ServerId. Let the signal expire when old
+            # Stops cease, since a current Stop could come from a different server.
+            key = JELLYFIN_RANGE_FIELD_MISSING_KEY.format(user_id=user.id)
+            cache.set(key, True, JELLYFIN_TEMPLATE_OUTDATED_TTL)
+
         # Update live playback state (before media tracking)
         playback_media_type = self._get_live_playback_media_type(payload)
         playback_context = self._update_live_playback_state(
@@ -248,9 +283,10 @@ class JellyfinWebhookProcessor(BaseWebhookProcessor):
         )
 
         position_seconds, duration_seconds = self._get_playback_progress(payload)
+        played = self._is_played(payload)
         if not self._should_record(
             "mark" if self._is_manual_mark(payload) else JELLYFIN_EVENT_MAP[event_type],
-            played=self._is_played(payload),
+            played=played,
             position_seconds=position_seconds,
             duration_seconds=duration_seconds,
         ):
@@ -263,12 +299,21 @@ class JellyfinWebhookProcessor(BaseWebhookProcessor):
             return
 
         processed_item = self._process_media(payload, user, ids)
-        if event_type == "Stop" and processed_item and playback_context:
-            live_playback.store_playback_progress(
-                user.id,
-                item=processed_item,
-                **playback_context,
-            )
+        if event_type == "Stop" and processed_item:
+            if playback_context:
+                live_playback.store_playback_progress(
+                    user.id,
+                    item=processed_item,
+                    **playback_context,
+                )
+            if played and item.get("Type") == "Episode":
+                start = _episode_index(item.get("IndexNumber"))
+                end = _episode_index(item.get("IndexNumberEnd"))
+                if start is not None and end is not None and end > start:
+                    # The IDs identify one episode. The end index only signals
+                    # that the file includes more episodes in Jellyfin's order.
+                    key = JELLYFIN_RANGE_SKIPPED_KEY.format(user_id=user.id)
+                    cache.set(key, True, JELLYFIN_TEMPLATE_OUTDATED_TTL)
 
     def _is_supported_event(self, event_type, user=None):
         if event_type in (

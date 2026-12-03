@@ -6672,7 +6672,7 @@
     },
     "frontend/providers/mountSetupGuide.jsx": {
       "register": "SET-IMPORT",
-      "purpose": "Browser mount for the universal setup guide: server fallback copy values, clipboard and link intents."
+      "purpose": "Browser mount for the universal setup guide: server fallback copy values, clipboard and link intents. Jellyfin Connection receives the official plugin template, the re-copy warning for recent old-template traffic, and the skipped-episode explanation through the shared guide model."
     },
     "frontend/providers/transport.web.js": {
       "register": "SET-PROVIDERS",

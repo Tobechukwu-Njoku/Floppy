@@ -260,3 +260,27 @@ are debounced per connection. Scheduled push and pull tasks, health checks and
 Playback Reporting cursors all take an `account_id`; Playback Reporting row
 identities are prefixed with the connection's `identity_scope` so equal rowids
 on two servers never collide.
+
+For an episode Stop, the official Jellyfin Webhook plugin exposes
+`EpisodeNumberEnd` when the item has an inclusive end index. The shipped
+Floppy template sends it as `Item.IndexNumberEnd`, with an empty string
+when Jellyfin supplies no end. The worker reads the range from the Stop
+payload and makes no Jellyfin item request to find it. Existing installs
+using the official plugin need to re-copy the template to detect merged
+files. The unofficial plugin's Default payload can supply the same field
+through its item DTO. Episode indexes for detection must be nonnegative JSON
+integers or strings of ASCII decimal digits. A missing, empty, malformed,
+equal or reversed end leaves the usual single-episode handling in place.
+
+The completed Stop records the first episode through the usual provider-ID
+lookup, event time and dedupe rules. The end index describes Jellyfin's
+episode order. The plugin sends one item name and provider ID map, while
+Jellyfin can join translated titles, omit missing results and use locally
+edited titles. Reliable tracking of later episodes requires an identity
+for each constituent episode. Jellyfin Connection explains the skipped
+plays after a valid completed range. Now Playing tracks one session per
+file. Partial stops and manual marks keep their existing behavior.
+
+Emby keeps its existing first-episode behavior and ignores the Jellyfin
+range field. Plex and Kodi list each episode of a merged file as its own
+item and send one episode number per payload.

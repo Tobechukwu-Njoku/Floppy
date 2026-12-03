@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.core.cache.backends.locmem import LocMemCache
 from django.test import Client, TestCase, override_settings, tag
 from django.urls import reverse
 from django.utils import timezone
@@ -32,10 +33,418 @@ from integrations import tasks
 from integrations.jellyfin_client import JellyfinClientError
 from integrations.models import CollectionSourceState, JellyfinAccount, SourcePage
 from integrations.webhooks.jellyfin import (
+    JELLYFIN_RANGE_FIELD_MISSING_KEY,
+    JELLYFIN_RANGE_SKIPPED_KEY,
     JELLYFIN_SERIES_ID_MISSING_KEY,
+    JELLYFIN_TEMPLATE_OUTDATED_TTL,
     JellyfinWebhookProcessor,
+    jellyfin_range_skipped,
     jellyfin_template_outdated,
 )
+
+
+@patch("integrations.webhooks.jellyfin.JellyfinClient")
+class JellyfinEpisodeRangeTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username="range-viewer")
+        self.payload = {
+            "Event": "Stop",
+            "ServerId": "range-server",
+            "Item": {
+                "Type": "Episode",
+                "Id": "merged-episode",
+                "Name": "Middle Ground / Mission Accomplished",
+                "SeriesName": "The Wire",
+                "ParentIndexNumber": 3,
+                "IndexNumber": 11,
+                "ProviderIds": {"Tvdb": "10011"},
+                "UserData": {"Played": True},
+            },
+        }
+        JellyfinAccount.objects.create(
+            user=self.user,
+            base_url="https://range.jellyfin.local",
+            api_key="enc",
+            server_id="range-server",
+        )
+        self.enterContext(
+            patch(
+                "integrations.webhooks.jellyfin.decrypt_or_raise", return_value="key"
+            ),
+        )
+        self.enterContext(
+            patch(
+                "app.providers.tmdb.find",
+                return_value={
+                    "tv_episode_results": [
+                        {"show_id": 1438, "season_number": 3, "episode_number": 11},
+                    ],
+                    "tv_results": [],
+                },
+            ),
+        )
+        self.enterContext(
+            patch(
+                "app.providers.tmdb.tv_with_seasons",
+                return_value={
+                    "media_id": "1438",
+                    "title": "The Wire",
+                    "image": "",
+                    "season/3": {
+                        "image": "",
+                        "episodes": [
+                            {"episode_number": 11, "name": "Middle Ground", "runtime": 60},
+                            {"episode_number": 12, "name": "Mission Accomplished", "runtime": 60},
+                        ],
+                    },
+                    "related": {"seasons": [{"season_number": 3}]},
+                },
+            ),
+        )
+        self.addCleanup(live_playback.clear_user_playback_state, self.user.id)
+        self.addCleanup(
+            cache.delete_many,
+            [
+                JELLYFIN_RANGE_FIELD_MISSING_KEY.format(user_id=self.user.id),
+                JELLYFIN_RANGE_SKIPPED_KEY.format(user_id=self.user.id),
+            ],
+        )
+
+    def assert_completed_episodes(self, *numbers):
+        episodes = Episode.objects.filter(
+            related_season__user=self.user,
+            end_date__isnull=False,
+        ).order_by("item__season_number", "item__episode_number")
+        self.assertEqual(
+            list(episodes.values_list("item__season_number", "item__episode_number")),
+            [(3, number) for number in numbers],
+        )
+
+    def test_stop_records_only_first_episode_once(self, mock_client):
+        self.payload["Item"]["IndexNumberEnd"] = "12"
+        JellyfinAccount.objects.create(
+            user=self.user,
+            base_url="https://other.jellyfin.local",
+            api_key="other-enc",
+            server_id="other-server",
+        )
+        processor = JellyfinWebhookProcessor()
+        with patch.object(
+            processor,
+            "_update_live_playback_state",
+            wraps=processor._update_live_playback_state,
+        ) as update_live:
+            processor.process_payload(self.payload, self.user)
+            update_live.assert_called_once()
+        mock_client.assert_not_called()
+        self.assert_completed_episodes(11)
+        self.assertTrue(jellyfin_range_skipped(self.user.id))
+
+        processor.process_payload(self.payload, self.user)
+        self.assert_completed_episodes(11)
+
+    def test_late_play_and_duplicate_stop_preserve_completed_progress(self, mock_client):
+        self.payload["Item"].update(IndexNumberEnd="12", RunTimeTicks="36000000000")
+        self.payload["PlaybackPositionTicks"] = "35000000000"
+        second = timezone.now().replace(microsecond=0) - timedelta(seconds=5)
+        stopped_at = second + timedelta(milliseconds=900)
+        earlier_play = {**self.payload, "Event": "Play", "PlaybackPositionTicks": "0"}
+        for payload, at, event_id in (
+            (self.payload, stopped_at, "range-stop"),
+            (earlier_play, second + timedelta(milliseconds=100), "late-play"),
+            (self.payload, stopped_at, "range-stop"),
+        ):
+            tasks.process_webhook(
+                "jellyfin", payload, self.user.id, received_at=at.isoformat(), event_id=event_id,
+            )
+
+        self.assert_completed_episodes(11)
+        progress = PlaybackProgress.objects.get(user=self.user, item__episode_number=11)
+        self.assertTrue(progress.completed)
+        self.assertEqual(progress.last_event_at, stopped_at)
+        state = live_playback.get_user_playback_state(self.user.id)
+        self.assertEqual(state["status"], live_playback.PLAYBACK_STATUS_STOPPED)
+        mock_client.assert_not_called()
+
+    def test_stop_below_threshold_skips_range(self, mock_client):
+        self.payload["PlaybackPositionTicks"] = "10000000"
+        self.payload["Item"]["RunTimeTicks"] = "36000000000"
+        self.payload["Item"]["IndexNumberEnd"] = 12
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes()
+        self.assertFalse(jellyfin_range_skipped(self.user.id))
+
+    def test_partial_stop_skips_range(self, mock_client):
+        self.payload["PlaybackPositionTicks"] = "18000000000"
+        self.payload["Item"]["RunTimeTicks"] = "36000000000"
+        self.payload["Item"]["IndexNumberEnd"] = 12
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes()
+        self.assertTrue(TV.objects.filter(user=self.user).exists())
+        self.assertFalse(jellyfin_range_skipped(self.user.id))
+
+    def test_missing_payload_range_records_one_episode_without_lookup(self, mock_client):
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes(11)
+        self.assertFalse(jellyfin_range_skipped(self.user.id))
+
+    def test_invalid_payload_range_preserves_first_episode(self, mock_client):
+        for end_index in ("", None, 10, 11, 12.0, True, "invalid", "1_2", " 12 ", "+12", "\uff11\uff12"):
+            with self.subTest(end_index=end_index):
+                self.payload["Item"]["IndexNumberEnd"] = end_index
+                JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+                self.assert_completed_episodes(11)
+                self.assertFalse(jellyfin_range_skipped(self.user.id))
+        mock_client.assert_not_called()
+
+    def test_manual_mark_only_marks_first_episode(self, mock_client):
+        self.user.jellyfin_mark_played_enabled = True
+        self.payload["Event"] = "MarkPlayed"
+        self.payload["Item"]["IndexNumberEnd"] = 12
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes(11)
+        self.assertFalse(jellyfin_range_skipped(self.user.id))
+
+    def resolve_first_episode_to(self, season, episode, seasons, *, names=None):
+        """Mock provider resolution and its episode catalogue."""
+        names = names or {}
+
+        def tv_with_seasons(media_id, season_numbers, language=None):
+            metadata = {
+                "media_id": "1438",
+                "title": "The Wire",
+                "image": "",
+                "related": {
+                    "seasons": [{"season_number": number} for number in seasons],
+                },
+            }
+            for number in season_numbers:
+                if number in seasons:
+                    metadata[f"season/{number}"] = {
+                        "image": "",
+                        "episodes": [
+                            {"episode_number": n, "name": names.get(n, ""), "runtime": 60}
+                            for n in seasons[number]
+                        ],
+                    }
+            return metadata
+
+        self.enterContext(
+            patch(
+                "app.providers.tmdb.find",
+                return_value={
+                    "tv_episode_results": [
+                        {
+                            "show_id": 1438,
+                            "season_number": season,
+                            "episode_number": episode,
+                        },
+                    ],
+                    "tv_results": [],
+                },
+            ),
+        )
+        self.enterContext(
+            patch("app.providers.tmdb.tv_with_seasons", side_effect=tv_with_seasons),
+        )
+
+    def completed_episodes(self):
+        return list(
+            Episode.objects.filter(
+                related_season__user=self.user, end_date__isnull=False
+            )
+            .order_by("item__season_number", "item__episode_number")
+            .values_list("item__season_number", "item__episode_number"),
+        )
+
+    def test_range_skips_followers_when_first_episode_resolves_to_another_season(
+        self, mock_client,
+    ):
+        # Jellyfin numbers the file S1E3-E4 (absolute or DVD order); TMDB's
+        # season 1 ends at E2 and the episode's TVDB id resolves to S2E1.
+        self.payload["Item"].update(
+            {"ParentIndexNumber": 1, "IndexNumber": 3, "IndexNumberEnd": 4},
+        )
+        self.resolve_first_episode_to(2, 1, {1: [1, 2], 2: [1, 2]})
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assertEqual(self.completed_episodes(), [(2, 1)])
+
+    def test_reordered_follower_does_not_mark_unwatched_episode(self, mock_client):
+        # Jellyfin DVD order E11,E12 corresponds to aired order E12,E14.
+        # The webhook only identifies E12 in aired order. E13 exists but
+        # wasn't watched, and the webhook has no way to establish E14.
+        self.payload["Item"]["IndexNumberEnd"] = "12"
+        self.resolve_first_episode_to(3, 12, {3: [11, 12, 13, 14]})
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes(12)
+
+    def test_matching_first_coordinates_do_not_establish_follower_identity(
+        self, mock_client,
+    ):
+        # DVD E11-E12 contains aired E11 and E14. With only the first
+        # title and ID, the payload is identical to an aired E11-E12 range.
+        self.payload["Item"].update(Name="Middle Ground", IndexNumberEnd="12")
+        self.resolve_first_episode_to(
+            3, 11, {3: [11, 12, 13, 14]},
+            names={11: "Middle Ground", 12: "Mission Accomplished", 14: "The Comeback"},
+        )
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes(11)
+
+    def test_edited_display_name_cannot_credit_catalogue_match(self, mock_client):
+        self.payload["Item"].update(Name="Start / Finale", IndexNumberEnd="12")
+        self.resolve_first_episode_to(
+            3, 11, {3: [11, 14, 98]}, names={11: "Start", 14: "End", 98: "Finale"},
+        )
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes(11)
+
+    def test_provider_omission_and_separator_cannot_fabricate_followers(self, mock_client):
+        self.payload["Item"].update(Name="Start / West / East", IndexNumberEnd="13")
+        self.resolve_first_episode_to(
+            3, 11, {3: [11, 14, 19, 22]},
+            names={11: "Start", 14: "West / East", 19: "West", 22: "East"},
+        )
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        mock_client.assert_not_called()
+        self.assert_completed_episodes(11)
+
+    def test_old_template_warning_survives_current_stop_from_another_server(
+        self, mock_client,
+    ):
+        JellyfinAccount.objects.create(
+            user=self.user,
+            base_url="https://updated.jellyfin.local",
+            api_key="other-enc",
+            server_id="updated-server",
+        )
+        # Neither official template includes ServerId.
+        self.payload.pop("ServerId")
+        self.payload["PlaybackPositionTicks"] = "36000000000"
+        processor = JellyfinWebhookProcessor()
+        processor.process_payload(self.payload, self.user)
+        self.assert_completed_episodes(11)
+        self.assertTrue(jellyfin_template_outdated(self.user.id))
+
+        updated = {
+            **self.payload,
+            "Item": {
+                **self.payload["Item"],
+                "Id": "current-episode",
+                "IndexNumberEnd": "",
+            },
+        }
+        processor.process_payload(updated, self.user)
+
+        self.assert_completed_episodes(11)
+        self.assertTrue(jellyfin_template_outdated(self.user.id))
+        mock_client.assert_not_called()
+
+    def test_template_warning_expires_after_old_stops_cease(self, mock_client):
+        notice_cache = LocMemCache("jellyfin-template-warning-test", {})
+        self.addCleanup(notice_cache.clear)
+        self.enterContext(patch("integrations.webhooks.jellyfin.cache", notice_cache))
+        clock = MagicMock()
+        clock.time.return_value = 100.0
+        self.enterContext(patch("django.core.cache.backends.base.time", clock))
+        self.enterContext(patch("django.core.cache.backends.locmem.time", clock))
+
+        self.payload.pop("ServerId")
+        self.payload["PlaybackPositionTicks"] = "36000000000"
+        processor = JellyfinWebhookProcessor()
+        processor.process_payload(self.payload, self.user)
+        self.assertTrue(jellyfin_template_outdated(self.user.id))
+        self.assert_completed_episodes(11)
+
+        # Another old Stop renews the warning. Switching to the current
+        # template stops extending that window and detects merged files.
+        clock.time.return_value += 60
+        processor.process_payload(self.payload, self.user)
+        clock.time.return_value += JELLYFIN_TEMPLATE_OUTDATED_TTL - 30
+        current = {
+            **self.payload,
+            "Item": {**self.payload["Item"], "IndexNumberEnd": "12"},
+        }
+        processor.process_payload(current, self.user)
+        self.assertTrue(jellyfin_template_outdated(self.user.id))
+        self.assert_completed_episodes(11)
+        self.assertTrue(jellyfin_range_skipped(self.user.id))
+
+        clock.time.return_value += 31
+        self.assertFalse(jellyfin_template_outdated(self.user.id))
+        self.assertTrue(jellyfin_range_skipped(self.user.id))
+        mock_client.assert_not_called()
+
+    def test_merged_file_rewatch_preserves_prior_episode_history(self, mock_client):
+        self.user.anime_enabled = False
+        self.resolve_first_episode_to(3, 12, {3: [11, 12]})
+        self.payload["Item"]["IndexNumber"] = 12
+        processor = JellyfinWebhookProcessor()
+        processor.process_payload(self.payload, self.user)
+        previous_play = Episode.objects.get(related_season__user=self.user)
+        self.assertEqual(previous_play.item.episode_number, 12)
+
+        self.resolve_first_episode_to(3, 11, {3: [11]})
+        self.payload["Item"].update({"IndexNumber": 11, "IndexNumberEnd": 12})
+        now = timezone.now()
+        self.payload["Item"]["UserData"]["LastPlayedDate"] = (
+            now - timedelta(days=1)
+        ).isoformat()
+        processor.process_payload(self.payload, self.user)
+        self.payload["Item"]["UserData"]["LastPlayedDate"] = now.isoformat()
+        processor.process_payload(self.payload, self.user)
+
+        self.assertTrue(Episode.objects.filter(pk=previous_play.pk).exists())
+        self.assert_completed_episodes(11, 11, 12)
+
+    def test_missing_range_coordinate_is_not_remapped_as_first_episode(self, mock_client):
+        self.payload["Item"]["IndexNumberEnd"] = 12
+        self.resolve_first_episode_to(3, 11, {3: [10, 11]})
+        # The remapper only has the first episode's IDs. A missing inferred
+        # follower must never be resolved through those IDs again.
+        with patch.object(
+            JellyfinWebhookProcessor,
+            "_remap_episode_numbering",
+            return_value=(3, 10, {"episodes": [{"episode_number": 10, "runtime": 60}]}),
+        ):
+            JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        self.assert_completed_episodes(11)
+
+    def test_stop_records_first_special_with_only_a_tmdb_id(self, mock_client):
+        self.payload["Item"].update(
+            {
+                "ParentIndexNumber": 0,
+                "IndexNumber": 1,
+                "IndexNumberEnd": 2,
+                "ProviderIds": {"Tmdb": "1438"},
+                "Name": "Behind the Scenes / Reunion",
+            },
+        )
+        self.resolve_first_episode_to(
+            0, 1, {0: [1, 2]}, names={1: "Behind the Scenes", 2: "Reunion"},
+        )
+        JellyfinWebhookProcessor().process_payload(self.payload, self.user)
+
+        self.assertEqual(self.completed_episodes(), [(0, 1)])
+        self.assertTrue(jellyfin_range_skipped(self.user.id))
 
 
 class JellyfinWebhookTests(TestCase):
@@ -52,6 +461,7 @@ class JellyfinWebhookTests(TestCase):
         """Clear cached playback state created by webhook tests."""
         live_playback.clear_user_playback_state(self.user.id)
         cache.delete(JELLYFIN_SERIES_ID_MISSING_KEY.format(user_id=self.user.id))
+        cache.delete(JELLYFIN_RANGE_FIELD_MISSING_KEY.format(user_id=self.user.id))
 
     def test_invalid_token(self):
         """Test webhook with invalid token returns 401."""

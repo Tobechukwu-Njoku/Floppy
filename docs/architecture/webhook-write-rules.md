@@ -102,5 +102,18 @@ raises `LookupError` at runtime. Both messages point here.
 The Jellyfin webhook template gained `SaveReason` and the real `Played` flag
 in #1250. While `UserDataSaved` events arrive without `SaveReason`, the
 Integrations page shows "Webhook template needs updating" on the official
-Jellyfin card (a 30-day cache flag, `JELLYFIN_TEMPLATE_OUTDATED_KEY`). When
-the template changes again, key the notice to the new field the same way.
+Jellyfin card (a 30-day cache flag, `JELLYFIN_TEMPLATE_OUTDATED_KEY`). Episode
+Stops from the official template also set a flag when they omit
+`Item.IndexNumberEnd`. The current template includes the field with an empty
+value for single episodes. Neither official template identifies the source
+server, so seeing the field on another Stop leaves the earlier warning in place.
+The range warning expires 30 days after the last Stop from an older template.
+Each subsequent old Stop renews the warning for another 30 days. The
+unofficial plugin's Default payload uses separate playback fields and can omit
+the end index without triggering the notice.
+
+A completed Jellyfin Stop with a valid increasing range still writes only
+the resolved first episode. After processing that episode, the worker sets
+a separate 30-day per-user signal so Jellyfin Connection explains why the
+remaining plays were skipped and how to add them. An updated template
+enables range detection. Full tracking requires per-episode identity data.
