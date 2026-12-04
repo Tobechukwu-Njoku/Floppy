@@ -311,6 +311,66 @@ class JellyfinEpisodeRangeTests(TestCase):
         )
         self.assertNotContains(response, "Floppy recorded only the first episode")
 
+    @patch("integrations.webhooks.anime_mappings.fetch_mapping_data")
+    @patch("app.providers.mal.anime")
+    @patch("app.providers.tmdb.tv_with_seasons")
+    @patch("app.providers.tmdb.find")
+    def test_flat_anime_stop_reports_only_merged_files(
+        self, find, tv, mal, mapping, mock_client,
+    ):
+        self.payload["Item"].update(
+            Name="The Journey's End",
+            SeriesName="Frieren: Beyond Journey's End",
+            ParentIndexNumber=1,
+            IndexNumber=1,
+            ProviderIds={"Tvdb": "9350138"},
+        )
+        find.return_value = {
+            "tv_episode_results": [
+                {"show_id": 209867, "season_number": 1, "episode_number": 1},
+            ],
+            "tv_results": [],
+        }
+        tv.return_value = {
+            "media_id": "209867",
+            "title": "Frieren: Beyond Journey's End",
+            "tvdb_id": 424536,
+            "season/1": {"episodes": [{"episode_number": 1}, {"episode_number": 2}]},
+        }
+        mapping.return_value = {"tvdb_show:424536:s1": {"mal:52991": {"1-28": "1-28"}}}
+        mal.return_value = {
+            "media_id": "52991",
+            "title": "Sousou no Frieren",
+            "image": "",
+            "max_progress": 28,
+        }
+        self.client.force_login(self.user)
+        url = reverse("provider_detail", args=["jellyfin"])
+        notice = "The webhook for a recent merged file identified only one episode."
+
+        # Same supported tracking path, first for one episode and then for a
+        # merged file. Both Stops resolve and credit only episode 1.
+        for end, check_notice in (("1", self.assertNotContains), ("2", self.assertContains)):
+            with self.subTest(end=end):
+                Anime.objects.filter(user=self.user).delete()
+                self.payload["Item"].update(IndexNumberEnd=end, Id=f"frieren-{end}")
+                tasks.process_webhook(
+                    "jellyfin",
+                    self.payload,
+                    self.user.id,
+                    received_at=timezone.now().isoformat(),
+                    event_id=f"frieren-stop-{end}",
+                )
+                self.assertEqual(
+                    list(Anime.objects.filter(user=self.user).values_list(
+                        "item__source", "item__media_id", "progress",
+                    )),
+                    [(Sources.MAL.value, "52991", 1)],
+                )
+                self.assertFalse(Episode.objects.filter(related_season__user=self.user).exists())
+                check_notice(self.client.get(url, {"tab": "connection"}), notice)
+        mock_client.assert_not_called()
+
     def test_matching_first_coordinates_do_not_establish_follower_identity(
         self, mock_client,
     ):

@@ -299,14 +299,18 @@ class JellyfinWebhookProcessor(BaseWebhookProcessor):
             return
 
         processed_item = self._process_media(payload, user, ids)
-        if event_type == "Stop" and processed_item:
-            if playback_context:
+        if event_type == "Stop":
+            if processed_item and playback_context:
                 live_playback.store_playback_progress(
                     user.id,
                     item=processed_item,
                     **playback_context,
                 )
-            if played and item.get("Type") == "Episode":
+            if (
+                played
+                and item.get("Type") == "Episode"
+                and (processed_item or self._tracked_mapped_episode)
+            ):
                 start = _episode_index(item.get("IndexNumber"))
                 end = _episode_index(item.get("IndexNumberEnd"))
                 if start is not None and end is not None and end > start:

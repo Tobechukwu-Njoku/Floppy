@@ -70,6 +70,8 @@ class BaseWebhookProcessor:
     # can be followed from receipt to persisted row. Subclasses overwrite it
     # at each decision point; see docs/architecture/webhook-delivery.md.
     outcome = "skipped"
+    # A mapped episode can be tracked without returning a live playback item.
+    _tracked_mapped_episode = False
 
     def process_payload(self, payload, user):
         """Process webhook payload."""
@@ -196,6 +198,7 @@ class BaseWebhookProcessor:
 
     def _process_media(self, payload, user, ids):
         """Route processing based on media type."""
+        self._tracked_mapped_episode = False
         media_type = self._get_media_type(payload)
         if not media_type:
             logger.debug("Ignoring unsupported media type")
@@ -310,6 +313,7 @@ class BaseWebhookProcessor:
                             mal_episode_number,
                         )
                     elif anime_outcome:
+                        self._tracked_mapped_episode = True
                         return None
 
         series_title = self._extract_series_title(payload)
@@ -650,6 +654,7 @@ class BaseWebhookProcessor:
                     anime_route_refused = True
                     continue
                 if anime_outcome:
+                    self._tracked_mapped_episode = True
                     return None
 
             # The AniBridge mapping is keyed by TVDB show. When TMDB carries no
@@ -740,9 +745,10 @@ class BaseWebhookProcessor:
                     anime_route_refused = True
                     continue
                 if anime_outcome:
+                    self._tracked_mapped_episode = True
                     return None
 
-            if self._try_route_tvdb_anime(
+            anime_outcome = self._try_route_tvdb_anime(
                 payload,
                 user,
                 media_id,
@@ -750,7 +756,9 @@ class BaseWebhookProcessor:
                 tv_metadata,
                 # Reuse the id resolved above rather than resolving twice.
                 mapping_tvdb_id or tvdb_id,
-            ):
+            )
+            if anime_outcome:
+                self._tracked_mapped_episode = anime_outcome is not ANIME_EPISODE_REFUSED
                 return None
 
             anime_home = existing_anime_home

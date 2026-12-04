@@ -113,8 +113,9 @@ unofficial plugin's Default payload uses separate playback fields and can omit
 the end index without triggering the notice.
 
 A completed Jellyfin Stop with a valid increasing range still processes one
-resolved episode. When tracking returns an episode item, the worker sets a
-separate 30-day per-user signal. Jellyfin Connection explains that the webhook
+resolved episode. When the episode is handled by tracking, including through
+a flat MAL mapping, the worker sets a separate 30-day per-user signal.
+Jellyfin Connection explains that the webhook
 identified one episode and prompts users to check their history for missing
 plays. An updated template enables range detection. Full tracking requires
 per-episode identity data.
