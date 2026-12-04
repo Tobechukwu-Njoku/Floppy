@@ -27,6 +27,10 @@ logger = logging.getLogger(__name__)
 # in both libraries at once (discussion #967).
 ANIME_EPISODE_REFUSED = object()
 
+# The grouped route consumed the event without recording it. Stop routing
+# here so a failed grouped write cannot create a second, flat entry.
+GROUPED_ANIME_EPISODE_NOT_LOGGED = object()
+
 # Bounds the per-candidate show lookups a title tie can cost.
 MAX_SEASON_TIEBREAK_CANDIDATES = 5
 
@@ -313,7 +317,7 @@ class BaseWebhookProcessor:
                             mal_episode_number,
                         )
                     elif anime_outcome:
-                        self._tracked_mapped_episode = True
+                        self._tracked_mapped_episode = anime_outcome is True
                         return None
 
         series_title = self._extract_series_title(payload)
@@ -654,7 +658,7 @@ class BaseWebhookProcessor:
                     anime_route_refused = True
                     continue
                 if anime_outcome:
-                    self._tracked_mapped_episode = True
+                    self._tracked_mapped_episode = anime_outcome is True
                     return None
 
             # The AniBridge mapping is keyed by TVDB show. When TMDB carries no
@@ -745,7 +749,7 @@ class BaseWebhookProcessor:
                     anime_route_refused = True
                     continue
                 if anime_outcome:
-                    self._tracked_mapped_episode = True
+                    self._tracked_mapped_episode = anime_outcome is True
                     return None
 
             anime_outcome = self._try_route_tvdb_anime(
@@ -758,7 +762,7 @@ class BaseWebhookProcessor:
                 mapping_tvdb_id or tvdb_id,
             )
             if anime_outcome:
-                self._tracked_mapped_episode = anime_outcome is not ANIME_EPISODE_REFUSED
+                self._tracked_mapped_episode = anime_outcome is True
                 return None
 
             anime_home = existing_anime_home
@@ -2869,14 +2873,12 @@ class BaseWebhookProcessor:
                     episode_offset=episode_offset,
                 )
 
-        if (
-            user.group_scrobbled_anime
-            and self._is_played(payload)
-            and self._scrobble_to_grouped_anime(
-                anime_item, episode_number, anibridge_data, payload, user
+        if user.group_scrobbled_anime and self._is_played(payload):
+            grouped_outcome = self._scrobble_to_grouped_anime(
+                anime_item, episode_number, anibridge_data, payload, user,
             )
-        ):
-            return True
+            if grouped_outcome:
+                return grouped_outcome
 
         anime_instances = app.models.Anime.objects.filter(item=anime_item, user=user)
         current_instance = select_preferred_activity_entry(anime_instances)
@@ -2937,7 +2939,9 @@ class BaseWebhookProcessor:
         """Log a MAL-mapped episode as grouped anime, converting a flat entry first.
 
         Returns False when no single TMDB season covers the MAL episode or the
-        conversion is refused, so the caller keeps the flat entry.
+        conversion is refused, so the caller keeps the flat entry. A refused
+        write after choosing the grouped route consumes the event, without
+        reporting a successful scrobble.
         """
         from app.services import anime_migration
 
@@ -3000,6 +3004,7 @@ class BaseWebhookProcessor:
                 season_number,
                 tmdb_episode,
             )
+            return GROUPED_ANIME_EPISODE_NOT_LOGGED
         return True
 
     def _queue_collection_metadata_update(self, payload, user, item):

@@ -318,32 +318,7 @@ class JellyfinEpisodeRangeTests(TestCase):
     def test_flat_anime_stop_reports_only_merged_files(
         self, find, tv, mal, mapping, mock_client,
     ):
-        self.payload["Item"].update(
-            Name="The Journey's End",
-            SeriesName="Frieren: Beyond Journey's End",
-            ParentIndexNumber=1,
-            IndexNumber=1,
-            ProviderIds={"Tvdb": "9350138"},
-        )
-        find.return_value = {
-            "tv_episode_results": [
-                {"show_id": 209867, "season_number": 1, "episode_number": 1},
-            ],
-            "tv_results": [],
-        }
-        tv.return_value = {
-            "media_id": "209867",
-            "title": "Frieren: Beyond Journey's End",
-            "tvdb_id": 424536,
-            "season/1": {"episodes": [{"episode_number": 1}, {"episode_number": 2}]},
-        }
-        mapping.return_value = {"tvdb_show:424536:s1": {"mal:52991": {"1-28": "1-28"}}}
-        mal.return_value = {
-            "media_id": "52991",
-            "title": "Sousou no Frieren",
-            "image": "",
-            "max_progress": 28,
-        }
+        self.configure_frieren_stop(find, tv, mal, mapping)
         self.client.force_login(self.user)
         url = reverse("provider_detail", args=["jellyfin"])
         notice = "The webhook for a recent merged file identified only one episode."
@@ -370,6 +345,76 @@ class JellyfinEpisodeRangeTests(TestCase):
                 self.assertFalse(Episode.objects.filter(related_season__user=self.user).exists())
                 check_notice(self.client.get(url, {"tab": "connection"}), notice)
         mock_client.assert_not_called()
+
+    @patch("integrations.webhooks.anime_mappings.fetch_mapping_data")
+    @patch("app.providers.mal.anime")
+    @patch("app.providers.tmdb.tv_with_seasons")
+    @patch("app.providers.tmdb.find")
+    def test_refused_grouped_anime_stop_does_not_report_range(
+        self, find, tv, mal, mapping, mock_client,
+    ):
+        self.configure_frieren_stop(find, tv, mal, mapping)
+        # The grouped route reverses MAL episode 1 to TMDB S1E99, which
+        # does not exist in the authoritative season catalogue.
+        mapping.return_value["tmdb_show:209867:s1"] = {"mal:52991": {"99-126": "1-28"}}
+        self.user.group_scrobbled_anime = True
+        self.user.save(update_fields=["group_scrobbled_anime"])
+        self.payload["Item"]["IndexNumberEnd"] = "2"
+
+        with self.assertLogs("integrations.webhooks.base", level="ERROR") as logs:
+            tasks.process_webhook(
+                "jellyfin",
+                self.payload,
+                self.user.id,
+                received_at=timezone.now().isoformat(),
+                event_id="frieren-refused-grouped-stop",
+            )
+        self.assertIn(
+            "Per-episode scrobble for MAL 52991 was not logged at TMDB 209867 S1E99",
+            "\n".join(logs.output),
+        )
+        self.assertFalse(Anime.objects.filter(user=self.user).exists())
+        self.assertFalse(Episode.objects.filter(related_season__user=self.user).exists())
+        mock_client.assert_not_called()
+
+        self.client.force_login(self.user)
+        for route in ("provider_detail", "api_provider_detail"):
+            with self.subTest(route=route):
+                response = self.client.get(
+                    reverse(route, args=["jellyfin"]), {"tab": "connection"},
+                )
+                self.assertNotContains(
+                    response,
+                    "The webhook for a recent merged file identified only one episode.",
+                )
+
+    def configure_frieren_stop(self, find, tv, mal, mapping):
+        self.payload["Item"].update(
+            Name="The Journey's End",
+            SeriesName="Frieren: Beyond Journey's End",
+            ParentIndexNumber=1,
+            IndexNumber=1,
+            ProviderIds={"Tvdb": "9350138"},
+        )
+        find.return_value = {
+            "tv_episode_results": [
+                {"show_id": 209867, "season_number": 1, "episode_number": 1},
+            ],
+            "tv_results": [],
+        }
+        tv.return_value = {
+            "media_id": "209867",
+            "title": "Frieren: Beyond Journey's End",
+            "tvdb_id": 424536,
+            "season/1": {"episodes": [{"episode_number": 1}, {"episode_number": 2}]},
+        }
+        mapping.return_value = {"tvdb_show:424536:s1": {"mal:52991": {"1-28": "1-28"}}}
+        mal.return_value = {
+            "media_id": "52991",
+            "title": "Sousou no Frieren",
+            "image": "",
+            "max_progress": 28,
+        }
 
     def test_matching_first_coordinates_do_not_establish_follower_identity(
         self, mock_client,
